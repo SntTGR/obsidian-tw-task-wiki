@@ -1,12 +1,12 @@
 /* eslint-disable @typescript-eslint/no-non-null-assertion */
 import type TWPlugin from './main';
-import { exec } from 'child_process';
+import { execFile } from 'child_process';
 import { promisify } from 'util';
 import * as nt from 'neverthrow';
 import { Notice } from 'obsidian';
-import { shortUuid } from './util';
+import { safeArg, safeReport, shortUuid, userArguments } from './util';
 
-const asyncExec = promisify(exec);
+const asyncExecFile = promisify(execFile);
 
 export type Task = {
     uuid: string,
@@ -101,7 +101,12 @@ export default class TaskHandler {
     }
     
     async modifyTask(uuid: string, command: string) {
-        const result = await this.execTW(['rc.recurrence.confirmation:0', uuid, 'modify', command]);
+        // `command` is attribute words from the modify box or a custom action ("priority:H +x project:p").
+        // Split it into separate arguments (a single argument would be read as one description word) and vet each.
+        const words = userArguments(command);
+        const bad = words.find((w) => !safeArg(w));
+        if (bad !== undefined) return nt.err(new Error(`Refused argument: ${bad.slice(0, 40)}`));
+        const result = await this.execTW(['rc.recurrence.confirmation:0', uuid, 'modify', ...words]);
         if (result.isErr()) return result;
         this.plugin.emitter!.emit(TaskEvents.REFRESH);
         return nt.ok(null);
@@ -109,14 +114,14 @@ export default class TaskHandler {
 
     async annotateTask(uuid: string, text: string) {
         const escaped = text.replace(/\n/g, '\\n');
-        const result = await this.execTW(['rc.recurrence.confirmation:0', uuid, 'annotate', escaped]);
+        const result = await this.execTW(['rc.recurrence.confirmation:0', uuid, 'annotate', '--', escaped]);
         if (result.isErr()) return result;
         this.plugin.emitter!.emit(TaskEvents.REFRESH);
         return nt.ok(null);
     }
 
     async denotateTask(uuid: string, text: string) {
-        const result = await this.execTW(['rc.recurrence.confirmation:0', uuid, 'denotate', text]);
+        const result = await this.execTW(['rc.recurrence.confirmation:0', uuid, 'denotate', '--', text]);
         if (result.isErr()) return result;
         this.plugin.emitter!.emit(TaskEvents.REFRESH);
         return nt.ok(null);
@@ -158,13 +163,43 @@ export default class TaskHandler {
         new Notice('Last action undone');
     }
 
-    private execTW = (args: string[] | string): nt.ResultAsync<string, Error> => {        
-        let command = this.plugin.settings.tw_bin;
-        if (Array.isArray(args)) command += ' ' + args.map( s => `"${s}"`).join(' ');
-        else command += ' ' + args;
-        
-        this.plugin.logger!.debug_log('Executing: \n', command);
-        return nt.ResultAsync.fromPromise(asyncExec(command).then( v => v.stdout ).then(r => { this.plugin.logger!.debug_log('Result: \n', r); return r }), (e) => e instanceof Error ? e : new Error(String(e)));
+    /**
+     * Run the task binary with an argument vector (no shell).
+     * - string[]  : words built by this plugin (uuids, fixed verbs). Free text from a note is always placed
+     *               after a '--' by the caller, so it cannot be read as an option.
+     * - string    : words that may come from a note (new-task text, filter text). They are split with
+     *               userArguments() and every word is vetted by safeArg().
+     */
+    private execTW = (args: string[] | string): nt.ResultAsync<string, Error> => {
+        let list: string[];
+        if (Array.isArray(args)) {
+            list = args;
+        } else {
+            list = userArguments(args);
+            const bad = list.find((a) => !safeArg(a));
+            if (bad !== undefined) return nt.errAsync(new Error(`Refused argument: ${bad.slice(0, 40)}`));
+        }
+        const bin = this.plugin.settings.tw_bin;
+        this.plugin.logger!.debug_log('Executing:\n', bin, list);
+        return nt.ResultAsync.fromPromise(
+            asyncExecFile(bin, list, { maxBuffer: 64 * 1024 * 1024 })
+                .then((v) => v.stdout)
+                .then((r) => { this.plugin.logger!.debug_log('Result:\n', r); return r; }),
+            (e) => e instanceof Error ? e : new Error(String(e))
+        );
+    }
+
+    /** Like execTW, but `userWords` come from a note and are vetted; `fixed` are built by this plugin. */
+    private execTWTrusted = (userWords: string[], fixed: string[]): nt.ResultAsync<string, Error> => {
+        const bad = userWords.find((a) => !safeArg(a));
+        if (bad !== undefined) return nt.errAsync(new Error(`Refused argument: ${bad.slice(0, 40)}`));
+        const bin = this.plugin.settings.tw_bin;
+        const list = [...userWords, ...fixed];
+        this.plugin.logger!.debug_log('Executing:\n', bin, list);
+        return nt.ResultAsync.fromPromise(
+            asyncExecFile(bin, list, { maxBuffer: 64 * 1024 * 1024 }).then((v) => v.stdout),
+            (e) => e instanceof Error ? e : new Error(String(e))
+        );
     }
 
     private fetchReportColumns = async (clean_report: string): Promise<nt.Result<Array<Column>, Error>> => {
@@ -197,7 +232,11 @@ export default class TaskHandler {
         
     private fetchReportTasks = async (clean_report: string, clean_command?: string): Promise<nt.Result<Report, Error>> => {
         
-        const cleanReportNoQuotes = clean_report.slice(1, clean_report.length - 1);
+        const cleanReportNoQuotes = clean_report.trim();
+        if (!safeReport(cleanReportNoQuotes)) return nt.err(new Error(`Refused report: ${cleanReportNoQuotes.slice(0, 40)}`));
+        const filterWords = clean_command ? userArguments(clean_command) : [];
+        const badFilter = filterWords.find((w) => !safeArg(w));
+        if (badFilter !== undefined) return nt.err(new Error(`Refused argument: ${badFilter.slice(0, 40)}`));
 
         const colRes = await this.fetchReportColumns(cleanReportNoQuotes);
         if (colRes.isErr()) { return nt.err(colRes.error); }
@@ -220,9 +259,13 @@ export default class TaskHandler {
         const hyphenateOverride = `rc.hyphenate:0`
         // const emptyColumnsOverride = `rc.print.empty.columns:0`
     
-        const fullcommand : string = `${clean_report} ${clean_command ? clean_command + ' ' : ''}` + [colOverride, labOverride, verbosityOverride, colorOverride, widthOverride, heightOverride, rowPaddingOverride, columnPaddingOverride, hyphenateOverride].map(s => `"${s}"`).join(' ');
+        // Argument vector: report, the user's filter words, then the plugin's own overrides. The overrides
+        // are fixed here and are not note text, so they bypass safeArg's rc.* check by being added after it.
+        const userWords = filterWords;
+        const overrides = [colOverride, labOverride, verbosityOverride, colorOverride, widthOverride,
+            heightOverride, rowPaddingOverride, columnPaddingOverride, hyphenateOverride];
 
-        const twRes = await this.execTW(fullcommand);
+        const twRes = await this.execTWTrusted([cleanReportNoQuotes, ...userWords], overrides);
         if (twRes.isErr()) { 
             // Means that no matches were found
             return nt.ok({ columns: col, tasks: [], printedColumns: [] })

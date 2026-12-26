@@ -7,6 +7,7 @@ import { TWPluginLogger, clearUriCache, sanitize, sanitizeSingleArgument } from 
 import { SvelteComponent } from 'svelte';
 import { setGlobalContext } from './util';
 import { randomUUID } from 'crypto';
+import { findTaskNote, newNoteContent } from './note-lookup';
 
 class RightClickMenuAction 
 { 
@@ -152,12 +153,24 @@ export default class TWPlugin extends Plugin {
 		const folder = this.settings.tasknote_folder;
 		const filePath = `${folder}/${uuid}.md`;
 
-		let file = this.app.vault.getFileByPath(filePath);
+		// 1) the conventional path (fast), 2) any note whose frontmatter task_uuid matches, so notes can be moved or renamed
+		let file: TFile | null = this.app.vault.getFileByPath(filePath);
+		if (!file) {
+			const found = findTaskNote(uuid, this.app.vault.getMarkdownFiles().map((f) => ({
+				path: f.path,
+				mtime: f.stat.mtime,
+				taskUuid: this.app.metadataCache.getFileCache(f)?.frontmatter?.task_uuid,
+			})));
+			if (found) {
+				file = this.app.vault.getFileByPath(found.path);
+				if (found.others.length) new Notice(`Several notes have this task_uuid. Opened the newest. Others: ${found.others.join(', ')}`);
+			}
+		}
 		if (!file) {
 			if (!this.app.vault.getAbstractFileByPath(folder)) {
 				await this.app.vault.createFolder(folder);
 			}
-			file = await this.app.vault.create(filePath, `---\ntask_uuid: ${uuid}\n---\n`);
+			file = await this.app.vault.create(filePath, newNoteContent(uuid));
 			await this.handler?.annotateTask(uuid, this.settings.tasknote_annotation_prefix);
 		}
 		const leaf = this.app.workspace.getLeaf(false);
